@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.39.1] - 2026-12-22
+
+### Fixed
+- Facebook resumable video transfers now retry the same chunk in the existing upload session after transient HTTP/Graph errors, timeouts, connection failures, or malformed successful responses. The default is three retries with 2, 4, and 8 second delays; an explicit `RETRY` / `--retry` policy replaces it without multiplying attempts through the shared retry wrapper.
+- Transfer retries honor numeric and HTTP-date `Retry-After` headers, with delays capped at 120 seconds. Permanent authentication and validation failures stop immediately.
+- Facebook API failures now log HTTP status, response headers, a bounded body preview, attempt count, and upload session/offset context. Access tokens and sensitive response headers are redacted; successful response headers are available at DEBUG level.
+- Resumable uploads follow Facebook's returned byte ranges and reject invalid offsets, stalled transfers, and prematurely truncated files before finalizing the video.
+
+### Testing
+- Added regression coverage for HTML error recovery, retry exhaustion and configuration, rate limiting, network failures, safe diagnostics, shared retry interaction, and server-directed video chunks.
+
 ## [1.39.0] - 2026-07-13
 
 ### Changed

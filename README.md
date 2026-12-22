@@ -37,7 +37,7 @@ Saved response payload format:
 
 All actions and the `social` CLI support an optional overall retry policy for network requests.
 
-- Leave `RETRY`, the action `retry` input, or the CLI `--retry` option empty to fail immediately
+- Leave `RETRY`, the action `retry` input, or the CLI `--retry` option empty to fail immediately, except for Facebook resumable video transfers (see below)
 - `<retries>*immediately` retries immediately up to the specified number of retries
 - `<retries>*delay(<seconds>)` retries with a fixed delay
 - `<retries>*exp(<seconds>)` retries with exponential backoff starting from the given base delay
@@ -49,7 +49,9 @@ export RETRY="3*exp(2)"
 social x --post-content "Hello" --retry "2*delay(5)"
 ```
 
-Retry attempts are logged in `DEBUG` mode, including when GitHub Actions debug logging is enabled.
+Retry attempts are logged at WARNING level.
+
+Facebook resumable video transfers automatically retry a failed chunk up to three times with 2, 4, and 8 second delays. An explicit retry policy replaces this default; `0*immediately` disables retries. Transfer delays also respect `Retry-After`, capped at 120 seconds. Failed Facebook responses log status and headers with sensitive values redacted. See the [Facebook upload troubleshooting guide](post-to-facebook/README.md#upload-error-handling-v1391).
 
 ## Resolving Import Errors for Common Utilities
 

@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """
-Post content to a Facebook Page using the Facebook Graph API (v20.0) via direct HTTP requests.
+Post content to a Facebook Page using the Facebook Graph API via direct HTTP requests.
 """
 
 import os
 import json
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timezone
+from contextlib import nullcontext
+from email.utils import parsedate_to_datetime
+from urllib.parse import quote
+import time
 
 # Load environment variables from a local .env file if present (for local development)
 try:
@@ -38,6 +42,8 @@ from social_media_utils import (
     is_value_empty_or_na,
     save_post_response,
     is_remote_url,
+    parse_retry_spec,
+    suspend_requests_retry,
 )
 
 
@@ -48,33 +54,120 @@ GRAPH_API_BASE_URL = f"https://graph.facebook.com/{GRAPH_API_VERSION}"
 # Module-level logger
 logger = logging.getLogger(__name__)
 
+def _redact_graph_value(value, access_token):
+    """Remove the access token, including its URL-encoded form, from diagnostics."""
+    text = str(value)
+    if access_token:
+        for secret in (access_token, quote(access_token, safe='')):
+            text = text.replace(secret, '[REDACTED]')
+    return text
+
+
+def _graph_retry_delay(retry_config, retry_index, response=None):
+    """Apply the configured backoff and Retry-After, capped at two minutes."""
+    delay = retry_config['base_delay_seconds']
+    if retry_config['strategy'] == 'exp':
+        delay *= 2 ** retry_index
+    if response is not None:
+        retry_after = response.headers.get('Retry-After')
+        if retry_after:
+            try:
+                server_delay = int(retry_after)
+            except ValueError:
+                try:
+                    retry_date = parsedate_to_datetime(retry_after)
+                    if retry_date.tzinfo is None:
+                        retry_date = retry_date.replace(tzinfo=timezone.utc)
+                    server_delay = (retry_date - datetime.now(timezone.utc)).total_seconds()
+                except (TypeError, ValueError, OverflowError):
+                    server_delay = 0
+            delay = max(delay, server_delay)
+    return min(max(delay, 0), 120)
+
+
 def _graph_api_post(path: str, access_token: str, *, data=None, files=None, params=None, action: str, timeout: int = 60):
-    """Make a POST request to the Facebook Graph API and return the JSON payload."""
+    """POST JSON with diagnostics and bounded retries for resumable transfers.
+
+    Only transfer requests receive automatic retries: replaying a chunk in its
+    existing session is safe, whereas replaying a create/publish can duplicate a
+    post. An explicit RETRY policy replaces the transfer default.
+    """
     params = dict(params or {})
     params['access_token'] = access_token
-    logger.debug(f"Making Facebook Graph API {action} request to {path} with params={params} and data={data}")
-
+    is_transfer = isinstance(data, dict) and data.get('upload_phase') == 'transfer'
+    retry_config = None
+    if is_transfer:
+        retry_value = get_optional_env_var('RETRY', '').strip()
+        retry_config = parse_retry_spec(retry_value or '3*exp(2)')
+    max_attempts = 1 + (retry_config['retries'] if retry_config else 0)
+    context = ''
+    if is_transfer:
+        context = f" (session={data.get('upload_session_id')}, start_offset={data.get('start_offset')})"
+    logger.debug("Making Facebook Graph API %s request to %s%s", action, path, context)
     url = f"{GRAPH_API_BASE_URL}/{path}"
-    try:
-        response = requests.post(url, params=params, data=data, files=files, timeout=timeout)
-    except requests.RequestException as exc:
-        logger.error(f"Facebook Graph API {action} request failed: {exc}")
-        raise
+    for attempt in range(max_attempts):
+        response = None
+        try:
+            # The global requests wrapper must not multiply this retry budget.
+            with suspend_requests_retry() if is_transfer else nullcontext():
+                response = requests.post(url, params=params, data=data, files=files, timeout=timeout)
+        except requests.RequestException as exc:
+            failure = f"request raised {type(exc).__name__}"
+            retryable = isinstance(exc, (requests.Timeout, requests.ConnectionError))
+            if not is_transfer:
+                logger.error("Facebook Graph API %s %s", action, failure)
+                raise
+        else:
+            headers = {
+                key: '[REDACTED]' if any(secret in key.lower() for secret in ('cookie', 'token', 'authorization'))
+                else _redact_graph_value(value, access_token)
+                for key, value in response.headers.items()
+            }
+            payload = None
+            try:
+                payload = response.json()
+            except ValueError:
+                failure = 'returned non-JSON response'
+            else:
+                if not isinstance(payload, dict):
+                    failure = 'returned an unexpected JSON response (expected an object)'
+                elif response.ok and 'error' not in payload:
+                    logger.debug("Facebook Graph API %s response: HTTP %s; headers=%s", action, response.status_code, headers)
+                    return payload
+                else:
+                    failure = f"API error: {_redact_graph_value(payload.get('error', payload), access_token)}"
 
-    try:
-        payload = response.json()
-    except ValueError:
-        logger.error(f"Facebook Graph API {action} returned non-JSON response: {response.text}")
-        raise
+            error = payload.get('error') if isinstance(payload, dict) else None
+            retryable = (
+                response.status_code in {408, 425, 429}
+                or 500 <= response.status_code <= 599
+                or (response.ok and not isinstance(payload, dict))
+                or (isinstance(error, dict) and (
+                    error.get('is_transient') is True or error.get('code') in {1, 2, 4, 17, 341}
+                ))
+            )
+            body_preview = _redact_graph_value(response.text, access_token)[:2000]
+            logger.warning(
+                "Facebook Graph API %s%s %s (HTTP %s, attempt %s/%s); response headers=%s; body preview=%s",
+                action, context, failure, response.status_code, attempt + 1, max_attempts, headers, body_preview,
+            )
+            failure = f"{failure} (HTTP {response.status_code})"
 
-    if not response.ok or 'error' in payload:
-        error_info = payload.get('error', {}) if isinstance(payload, dict) else payload
-        logger.error(
-            f"Facebook Graph API {action} failed (status {response.status_code}): {error_info}"
+        if not retryable or attempt + 1 >= max_attempts:
+            if response is not None:
+                response.close()
+            raise RuntimeError(
+                f"Facebook Graph API {action}{context} failed after {attempt + 1} attempt(s): {failure}"
+            )
+        delay = _graph_retry_delay(retry_config, attempt, response)
+        if response is not None:
+            response.close()
+        logger.warning(
+            "Facebook Graph API %s%s %s; retrying in %s second(s) (attempt %s/%s)",
+            action, context, failure, delay, attempt + 2, max_attempts,
         )
-        raise RuntimeError(f"Facebook Graph API {action} failed")
-
-    return payload
+        if delay:
+            time.sleep(delay)
 
 
 def upload_photo(page_id: str, photo_path: str, message: str, published: bool, access_token: str, scheduled_publish_time: int = None) -> str:
@@ -190,6 +283,20 @@ def _upload_video_simple(page_id: str, video_path: str, description: str, publis
     return payload.get('id')
 
 
+def _video_upload_offsets(payload, video_size, fallback_start):
+    """Use Facebook's requested byte range; retain 4MB fallback for older responses."""
+    if 'start_offset' not in payload and 'end_offset' not in payload:
+        return fallback_start, min(fallback_start + 4 * 1024 * 1024, video_size)
+    try:
+        start = int(payload['start_offset'])
+        end = int(payload['end_offset'])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RuntimeError('Facebook returned invalid video upload offsets') from exc
+    if not 0 <= start <= end <= video_size or (start == end and start != video_size):
+        raise RuntimeError(f'Facebook returned invalid video upload offsets: {start}-{end}/{video_size}')
+    return start, end
+
+
 def _upload_video_resumable(page_id: str, video_path: str, description: str, published: bool, access_token: str, scheduled_publish_time: int = None, title: str = None) -> str:
     """
     Upload a large video using Facebook's resumable upload API.
@@ -222,20 +329,17 @@ def _upload_video_resumable(page_id: str, video_path: str, description: str, pub
     
     # Step 2: Transfer video data in chunks
     logger.info("Step 2: Transferring video data in chunks...")
-    # Use 4MB chunks - this is Facebook's recommended chunk size for video uploads
-    chunk_size = 1024 * 1024 * 4  # 4MB chunks
-    start_offset = 0
+    start_offset, end_offset = _video_upload_offsets(start_payload, video_size, 0)
     
     try:
         with open(video_path, 'rb') as video_file:
             while start_offset < video_size:
                 # Read chunk
                 video_file.seek(start_offset)
-                chunk = video_file.read(chunk_size)
+                chunk = video_file.read(end_offset - start_offset)
                 
-                # Defensive check - should not happen given while condition, but prevents infinite loop
-                if not chunk:
-                    break
+                if len(chunk) != end_offset - start_offset:
+                    raise RuntimeError(f'Video file ended before requested upload range {start_offset}-{end_offset}')
                 
                 # Upload chunk
                 chunk_end = min(start_offset + len(chunk), video_size)
@@ -259,7 +363,10 @@ def _upload_video_resumable(page_id: str, video_path: str, description: str, pub
                 
                 logger.debug(f"Chunk upload response: {transfer_payload}")
                 
-                start_offset += len(chunk)
+                next_start, next_end = _video_upload_offsets(transfer_payload, video_size, chunk_end)
+                if next_start <= start_offset:
+                    raise RuntimeError(f'Facebook video upload made no progress at offset {start_offset}')
+                start_offset, end_offset = next_start, next_end
         
         logger.info("Video data transfer complete")
         

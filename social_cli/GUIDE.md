@@ -121,7 +121,7 @@ Supported formats:
 - `<retries>*delay(<seconds>)`
 - `<retries>*exp(<seconds>)`
 
-If `--retry` is omitted, requests fail immediately. You can also set the same policy through the `RETRY` environment variable or JSON input config. Retry attempts are logged in `DEBUG` mode, including GitHub Actions debug mode.
+If `--retry` is omitted, requests fail immediately except for Facebook resumable video transfers, which retry a failed chunk three times with 2, 4, and 8 second delays. You can also set the same policy through the `RETRY` environment variable or JSON input config. An explicit policy replaces the Facebook transfer default; `0*immediately` disables it. Transfer delays respect `Retry-After`, capped at 120 seconds. Retry attempts are logged at WARNING level.
 
 ## Platform Setup
 

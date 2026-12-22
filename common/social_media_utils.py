@@ -8,6 +8,8 @@ import logging
 import json
 import re
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Optional, Dict, Any, Callable
 import requests
 from pathlib import Path
@@ -23,6 +25,7 @@ _json_config_loaded = False
 _original_requests_session_request = None
 _requests_retry_patched = False
 _active_retry_config = None
+_requests_retry_suspended = ContextVar('requests_retry_suspended', default=False)
 _retryable_http_status_codes = {408, 425, 429, 500, 502, 503, 504}
 _retryable_meta_error_subcodes = {4279009}
 
@@ -203,13 +206,23 @@ def configure_requests_retry() -> Optional[Dict[str, Any]]:
                 method,
                 url,
                 kwargs,
-                _active_retry_config,
+                None if _requests_retry_suspended.get() else _active_retry_config,
             )
 
         requests.sessions.Session.request = _request_with_configured_retry
         _requests_retry_patched = True
 
     return retry_config
+
+
+@contextmanager
+def suspend_requests_retry():
+    """Let a protocol-specific retry loop own the retry budget for this context."""
+    token = _requests_retry_suspended.set(True)
+    try:
+        yield
+    finally:
+        _requests_retry_suspended.reset(token)
 
 
 def reset_requests_retry_for_tests() -> None:

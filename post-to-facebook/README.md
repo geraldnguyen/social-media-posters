@@ -233,12 +233,12 @@ If you're developing within the social-media-posters repository:
 
 All actions and the `social` CLI support an optional overall retry policy for network requests.
 
-- Leave `retry`, `RETRY`, or `--retry` empty to fail immediately
+- Leave `retry`, `RETRY`, or `--retry` empty to fail immediately, except for resumable video transfers, which automatically retry transient failures (see [upload error handling](#upload-error-handling-v1391))
 - `3*immediately` retries immediately up to 3 times
 - `3*delay(5)` retries with a fixed 5-second delay up to 3 times
 - `3*exp(2)` retries with exponential backoff starting at 2 seconds up to 3 times
 
-When `LOG_LEVEL=DEBUG` or GitHub Actions debug mode is enabled, retry attempts are logged.
+Retry attempts are logged at WARNING level, including with the default INFO logging configuration.
 
 ## Inputs
 
@@ -254,7 +254,7 @@ When `LOG_LEVEL=DEBUG` or GitHub Actions debug mode is enabled, retry attempts a
 | `post-title` | Title for video/reel posts (v1.22.0+, only used for video files) | No | - |
 | `scheduled-publish-time` | Schedule post for future publication (posts only, not supported for comments). Supports ISO 8601 (e.g., "2024-12-31T23:59:59Z") or offset format (e.g., "+1d", "+2h", "+30m") | No | - |
 | `log-level` | Logging level (DEBUG, INFO, WARNING, ERROR) | No | INFO |
-| `retry` | Overall retry policy for network requests: `<retries>*immediately`, `<retries>*delay(<seconds>)`, or `<retries>*exp(<seconds>)` | No | immediate failure |
+| `retry` | Overall retry policy for network requests: `<retries>*immediately`, `<retries>*delay(<seconds>)`, or `<retries>*exp(<seconds>)` | No | immediate failure; resumable transfers use `3*exp(2)` |
 | `save-response` | Save response summary to `facebook-response.json` (`success`, `error`, `post_id`, `post_url`) | No | false |
 
 *`page-id` is required when creating a new post, but not required when posting a comment (use `fb-post-id` instead).
@@ -366,7 +366,7 @@ This action now uses **Facebook's resumable upload API** for reliable video uplo
 
 ### Features
 - **Automatic upload method selection**: Small videos (<5MB by default) use simple upload, large videos use resumable upload
-- **Chunked upload**: Large videos are uploaded in 4MB chunks to avoid timeout issues
+- **Chunked upload**: Large videos use Facebook's returned byte ranges, with a 4MB fallback when offsets are absent
 - **Configurable threshold**: Set `VIDEO_UPLOAD_THRESHOLD_MB` environment variable to customize the size threshold (default: 5MB)
 - **Extended timeout**: Chunk uploads have a 5-minute timeout for better reliability
 - **Detailed logging**: Track upload progress with INFO level logging showing each chunk transfer
@@ -391,10 +391,24 @@ You can customize the video upload behavior with environment variables:
 ### How It Works
 
 1. **Start Phase**: Initiates an upload session with Facebook, providing the video file size
-2. **Transfer Phase**: Uploads the video in 4MB chunks with progress tracking
+2. **Transfer Phase**: Uploads the byte ranges requested by Facebook with progress tracking
 3. **Finish Phase**: Finalizes the upload and publishes the video with metadata (description, privacy settings)
 
 This approach prevents timeout errors and provides better visibility into upload progress, especially for large video files.
+
+## Upload Error Handling (v1.39.1)
+
+Facebook sometimes returns an HTML error page instead of JSON during a chunk transfer. The error now includes the HTTP status and upload context instead of only a JSON decoding exception.
+
+- Failed responses log their status, response headers (including Facebook trace and usage headers), upload session and start offset, attempt number, and up to 2,000 characters of response body. Access tokens, authorization headers, and cookies are redacted. Successful response headers are logged at DEBUG level.
+- Resumable transfers automatically retry the same bytes and offset in the existing session up to three times, waiting 2, 4, and 8 seconds. Retryable failures include HTTP 408/425/429 and 5xx responses, transient Graph API errors, timeouts, connection failures, and non-JSON or non-object successful responses. Authentication and validation errors stop immediately.
+- Numeric and HTTP-date `Retry-After` headers can extend the delay; each delay is capped at 120 seconds.
+- An explicit `--retry`, `RETRY`, action `retry` input, or JSON `retry` policy replaces the transfer default. Use `--retry "0*immediately"` to disable retries. The shared request retry wrapper does not multiply transfer attempts.
+- Uploads follow server-provided offsets and stop on invalid ranges, missing file data, or a response that makes no progress. Completed chunks are not resent by the retry loop.
+
+Automatic retries apply to the transfer phase. Creating a new post or upload session and finalizing publication retain the optional overall retry behavior because replaying those writes can create duplicate posts.
+
+If all attempts fail, keep the logged status, trace headers, session ID, and byte offset for troubleshooting. An HTML error page alone does not establish the HTTP status or exact cause of the server failure.
 
 ## Limitations
 
